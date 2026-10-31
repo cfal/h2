@@ -917,7 +917,7 @@ impl HeaderBlock {
             if state.decoded_size > max_header_list_abuse_size {
                 return ControlFlow::Break(());
             }
-            if state.decoded_size >= max_header_list_size && !state.is_over_size {
+            if state.decoded_size > max_header_list_size && !state.is_over_size {
                 tracing::trace!("load_hpack; header list size over max");
                 state.is_over_size = true;
             }
@@ -1204,6 +1204,56 @@ mod test {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn header_list_size_limit_is_inclusive() {
+        for (encoded, size) in [(&b"\x88"[..], 42), (&b"\x00\x01x\x01v"[..], 34)] {
+            for limit in [size - 1, size, size + 1] {
+                let mut headers =
+                    Headers::new(StreamId::from(1), Pseudo::default(), HeaderMap::new());
+                let mut payload = BytesMut::from(encoded);
+                let mut decoder = hpack::Decoder::new(4096);
+                headers
+                    .load_hpack(&mut payload, limit, &mut decoder, true)
+                    .unwrap();
+                assert_eq!(headers.is_over_size(), size > limit);
+                assert_eq!(headers.decoded_size(), size);
+                if encoded == b"\x88" {
+                    assert_eq!(
+                        headers.pseudo().status,
+                        (size <= limit).then_some(StatusCode::OK)
+                    );
+                } else {
+                    let value = headers.fields().get("x").map(HeaderValue::as_bytes);
+                    assert_eq!(value, (size <= limit).then_some(&b"v"[..]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_list_abuse_limit_is_separate_from_configured_limit() {
+        // Each literal contributes 34 decoded bytes, including field overhead.
+        for (first, last) in [(0, 1), (0, 2), (0, 4), (0, 5), (2, 2), (2, 3)] {
+            let mut headers = Headers::new(StreamId::from(1), Pseudo::default(), HeaderMap::new());
+            let payload = |count| BytesMut::from(&b"\x00\x01x\x01v".repeat(count)[..]);
+            let mut decoder = hpack::Decoder::new(4096);
+            if first > 0 {
+                headers
+                    .load_hpack(&mut payload(first), 34, &mut decoder, false)
+                    .unwrap();
+            }
+            let result = headers.load_hpack(&mut payload(last), 34, &mut decoder, true);
+            let count = first + last;
+            if count > 4 {
+                assert!(matches!(result, Err(Error::HeaderListWayTooLarge)));
+            } else {
+                result.unwrap();
+                assert_eq!(headers.is_over_size(), count > 1);
+                assert_eq!(headers.fields().get_all("x").iter().count(), 1);
+            }
+        }
     }
 
     #[test]
