@@ -553,32 +553,7 @@ impl Inner {
                 match actions.recv.recv_headers(frame, stream, counts) {
                     Ok(()) => Ok(()),
                     Err(RecvHeaderBlockError::Oversize) => {
-                        if peer.is_server() {
-                            let mut resp = frame::Headers::new(
-                                stream.id,
-                                frame::Pseudo::response(
-                                    ::http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                                ),
-                                HeaderMap::new(),
-                            );
-                            resp.set_end_stream();
-                            let mut send_buffer = send_buffer.inner.lock().unwrap();
-                            let sent = actions.send.send_headers(
-                                resp, &mut send_buffer, stream, counts, &mut actions.task);
-                            debug_assert!(sent.is_ok(), "oversize response should not fail");
-
-                            actions.send.schedule_implicit_reset(
-                                stream,
-                                Reason::PROTOCOL_ERROR,
-                                counts,
-                                &mut actions.task);
-
-                            actions.recv.enqueue_reset_expiration(stream, counts);
-
-                            Ok(())
-                        } else {
-                            Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR))
-                        }
+                        Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR))
                     },
                     Err(RecvHeaderBlockError::State(err)) => Err(err),
                 }

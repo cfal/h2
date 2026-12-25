@@ -950,7 +950,7 @@ impl HeaderBlock {
                             self.field_size += header_size;
                             if self.fields.try_append(name, value).is_err() {
                                 // HeaderMap capacity exceeded — treat as over-size
-                                // so the stream is rejected downstream (RST_STREAM / 431)
+                                // so the stream is rejected downstream (RST_STREAM)
                                 // instead of panicking on the 24,577th unique header.
                                 self.is_over_size = true;
                             }

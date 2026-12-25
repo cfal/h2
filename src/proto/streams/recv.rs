@@ -227,9 +227,9 @@ impl Recv {
             // > Large) status code [RFC6585]. A client can discard responses
             // > that it cannot process.
             //
-            // So, if peer is a server, we'll send a 431. In either case,
-            // an error is recorded, which will send a REFUSED_STREAM,
-            // since we don't want any of the data frames either.
+            // This fork sends no 431, so that a server can stay silent. The
+            // error recorded here resets the stream with PROTOCOL_ERROR, since
+            // we don't want any of the data frames either.
             tracing::debug!(
                 "stream error REQUEST_HEADER_FIELDS_TOO_LARGE -- \
                  recv_headers: frame is over size; stream={:?}",

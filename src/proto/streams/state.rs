@@ -85,8 +85,6 @@ enum Cause {
     ///
     /// Examples of when this could happen:
     /// - User drops all references to a stream, so we want to CANCEL the it.
-    /// - Header block size was too large, so we want to REFUSE, possibly
-    ///   after sending a 431 response frame.
     ScheduledLibraryReset(Reason),
 }
 

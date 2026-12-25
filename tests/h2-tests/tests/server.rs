@@ -1086,7 +1086,7 @@ async fn sends_reset_cancel_when_res_body_is_dropped() {
 }
 
 #[tokio::test]
-async fn too_big_headers_sends_431() {
+async fn too_big_headers_sends_reset() {
     h2_support::trace_init!();
     let (io, mut client) = mock::new();
 
@@ -1100,44 +1100,6 @@ async fn too_big_headers_sends_431() {
                     .field("some-header", "some-value")
                     .eos(),
             )
-            .await;
-        client
-            .recv_frame(frames::headers(1).response(431).eos())
-            .await;
-        idle_ms(10).await;
-    };
-
-    let srv = async move {
-        let mut srv = server::Builder::new()
-            .max_header_list_size(64)
-            .handshake::<_, Bytes>(io)
-            .await
-            .expect("handshake");
-
-        let req = srv.next().await;
-        assert!(req.is_none(), "req is {:?}", req);
-    };
-
-    join(client, srv).await;
-}
-
-#[tokio::test]
-async fn too_big_headers_sends_reset_after_431_if_not_eos() {
-    h2_support::trace_init!();
-    let (io, mut client) = mock::new();
-
-    let client = async move {
-        let settings = client.assert_server_handshake().await;
-        assert_frame_eq(settings, frames::settings().max_header_list_size(64));
-        client
-            .send_frame(
-                frames::headers(1)
-                    .request("GET", "https://example.com/")
-                    .field("some-header", "some-value"),
-            )
-            .await;
-        client
-            .recv_frame(frames::headers(1).response(431).eos())
             .await;
         client.recv_frame(frames::reset(1).protocol_error()).await;
     };
@@ -1153,7 +1115,189 @@ async fn too_big_headers_sends_reset_after_431_if_not_eos() {
         assert!(req.is_none(), "req is {:?}", req);
     };
 
-    join(client, srv).await;
+    tokio::time::timeout(Duration::from_secs(5), join(client, srv))
+        .await
+        .expect("oversized headers reset timed out");
+}
+
+#[tokio::test]
+async fn too_big_headers_sends_reset_if_not_eos() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_frame_eq(settings, frames::settings().max_header_list_size(64));
+        client
+            .send_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .field("some-header", "some-value"),
+            )
+            .await;
+        client.recv_frame(frames::reset(1).protocol_error()).await;
+    };
+
+    let srv = async move {
+        let mut srv = server::Builder::new()
+            .max_header_list_size(64)
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+
+        let req = srv.next().await;
+        assert!(req.is_none(), "req is {:?}", req);
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), join(client, srv))
+        .await
+        .expect("oversized headers reset without END_STREAM timed out");
+}
+
+#[tokio::test]
+async fn too_big_headers_reset_ignores_padded_data_and_releases_capacity() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let mut data = vec![0u8; 16_384];
+    data[0] = 5;
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_frame_eq(settings, frames::settings().max_header_list_size(64));
+        client
+            .send_frame(
+                frames::headers(1)
+                    .request("POST", "https://example.com/")
+                    .field("some-header", "some-value"),
+            )
+            .await;
+        client.recv_frame(frames::reset(1).protocol_error()).await;
+
+        client.send_frame(frames::data(1, &data[..]).padded()).await;
+        client.send_frame(frames::data(1, &data[..]).padded()).await;
+        client
+            .recv_frame(frames::window_update(0, 16_384 * 2))
+            .await;
+        client.ping_pong([1; 8]).await;
+    };
+
+    let srv = async move {
+        let mut srv = server::Builder::new()
+            .max_header_list_size(64)
+            .reset_stream_duration(Duration::from_secs(60))
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+
+        assert!(srv.next().await.is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), join(client, srv))
+        .await
+        .expect("padded DATA after oversized headers timed out");
+}
+
+#[tokio::test]
+async fn too_big_headers_reset_preserves_hpack_state_for_sibling() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    // The long path exceeds the limit before x-after. This frame size makes
+    // x-after finish in CONTINUATION and enter the dynamic table there.
+    client.codec_mut().set_max_send_frame_size(16);
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_frame_eq(settings, frames::settings().max_header_list_size(190));
+        client
+            .send_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/0123456789abcde")
+                    .field("x-after", "from-continuation")
+                    .eos(),
+            )
+            .await;
+        client.recv_frame(frames::reset(1).protocol_error()).await;
+
+        client
+            .send_frame(
+                frames::headers(3)
+                    .request("GET", "/")
+                    .scheme("http")
+                    .field("x-after", "from-continuation")
+                    .eos(),
+            )
+            .await;
+        client
+            .recv_frame(frames::headers(3).response(200).eos())
+            .await;
+    };
+
+    let srv = async move {
+        let mut srv = server::Builder::new()
+            .max_header_list_size(190)
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+
+        let (req, mut stream) = srv.next().await.unwrap().unwrap();
+        assert_eq!(req.headers()["x-after"], "from-continuation");
+        let rsp = http::Response::builder().status(200).body(()).unwrap();
+        stream.send_response(rsp, true).unwrap();
+
+        assert!(srv.next().await.is_none());
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), join(client, srv))
+        .await
+        .expect("sibling response after oversized headers timed out");
+}
+
+#[tokio::test]
+async fn too_big_headers_resets_count_toward_local_limit() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_frame_eq(settings, frames::settings().max_header_list_size(64));
+        for id in [1, 3, 5] {
+            client
+                .send_frame(
+                    frames::headers(id)
+                        .request("GET", "https://example.com/")
+                        .field("some-header", "some-value")
+                        .eos(),
+                )
+                .await;
+            if id < 5 {
+                client.recv_frame(frames::reset(id).protocol_error()).await;
+            } else {
+                client
+                    .recv_frame(frames::go_away(5).calm().data("too_many_internal_resets"))
+                    .await;
+            }
+        }
+    };
+
+    let srv = async move {
+        let mut srv = server::Builder::new()
+            .max_header_list_size(64)
+            .max_local_error_reset_streams(Some(2))
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+
+        let err = srv.next().await.unwrap().unwrap_err();
+        assert!(err.is_go_away());
+        assert!(err.is_library());
+        assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), join(client, srv))
+        .await
+        .expect("oversized headers reset limit timed out");
 }
 
 #[tokio::test]
