@@ -320,7 +320,10 @@ impl Counts {
         );
 
         if stream.is_closed() {
-            if !stream.is_pending_reset_expiration() {
+            // Eviction can precede the scheduled reset. Unlinking now would
+            // turn in-flight DATA into a second reset for the same stream.
+            let reset_queued = stream.is_pending_send && stream.state.is_scheduled_reset();
+            if !stream.is_pending_reset_expiration() && !reset_queued {
                 stream.unlink();
             }
 

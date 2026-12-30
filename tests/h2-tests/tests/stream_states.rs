@@ -1184,6 +1184,48 @@ async fn rst_stream_max() {
 }
 
 #[tokio::test]
+async fn reset_eviction_preserves_pending_cancellations() {
+    let (io, mut srv) = mock::new();
+    let (mut client, mut conn) = client::Builder::new()
+        .max_concurrent_reset_streams(1)
+        .handshake::<_, Bytes>(io)
+        .await
+        .unwrap();
+    let first = client.get("https://example.com/");
+    let second = client.get("https://example.com/");
+    conn.drive(async {
+        srv.assert_client_handshake().await;
+        for id in [1, 3] {
+            srv.recv_frame(
+                frames::headers(id)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+            srv.send_frame(frames::headers(id).response(200)).await;
+        }
+    })
+    .await;
+    let (first, second) = conn.drive(join(first, second)).await;
+    // Both cancellations are scheduled before the driver can flush either reset.
+    drop(first.unwrap());
+    drop(second.unwrap());
+    srv.send_frame(frames::data(1, "in flight")).await;
+    conn.drive(async {
+        srv.recv_frame(frames::reset(1).cancel()).await;
+        srv.recv_frame(frames::reset(3).cancel()).await;
+        srv.send_frame(frames::data(3, "still retained").eos())
+            .await;
+        srv.ping_pong([1; 8]).await;
+        srv.send_frame(frames::data(1, "evicted").eos()).await;
+        srv.recv_frame(frames::reset(1).stream_closed()).await;
+    })
+    .await;
+    drop(srv);
+    conn.await.unwrap();
+}
+
+#[tokio::test]
 async fn reserved_state_recv_window_update() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
